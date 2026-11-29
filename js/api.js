@@ -1,8 +1,11 @@
 /* All communication with the database. Every call goes through a checked database function. */
 const api = (function () {
   const cfg = window.MK_CONFIG || {};
+  // Forgiving about the usual copy mistakes: spaces, a trailing slash, or the "/rest/v1/" part that Supabase shows in the Data API screen.
+  const url = String(cfg.SUPABASE_URL || '').trim().replace(/\/(rest|auth)\/v1.*$/i, '').replace(/\/+$/, '');
+  const key = String(cfg.SUPABASE_ANON_KEY || '').trim();
   let sb = null;
-  const client = () => (sb = sb || window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY,
+  const client = () => (sb = sb || window.supabase.createClient(url, key,
     { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false } }));
   async function rpc(name, args) {
     const { data, error } = await client().rpc(name, args || {});
@@ -10,8 +13,16 @@ const api = (function () {
     return data;
   }
   return {
-    configured: () => !!(cfg.SUPABASE_URL && cfg.SUPABASE_ANON_KEY && !/JOUW-/i.test(cfg.SUPABASE_URL + cfg.SUPABASE_ANON_KEY)),
-    async login(email, password) { const { data, error } = await client().auth.signInWithPassword({ email, password }); if (error) throw new Error('login'); return data; },
+    configured: () => !!(url && key && !/JOUW-/i.test(url + key)),
+    async login(email, password) {
+      let res; try { res = await client().auth.signInWithPassword({ email, password }); } catch (e) { throw new Error('network'); }
+      const error = res.error;
+      if (error) {
+        const bad = [400, 401, 422].includes(error.status), net = (error.status && !bad) || (!error.status && /fetch|network|load failed/i.test(error.message || ''));
+        throw new Error(net ? 'network' : 'login');          // 'network' = wrong address/key or no connection, 'login' = wrong e-mail or password
+      }
+      return res.data;
+    },
     async logout() { await client().auth.signOut(); },
     async session() { const { data } = await client().auth.getSession(); return data && data.session; },
     onAuth: (cb) => client().auth.onAuthStateChange(cb),

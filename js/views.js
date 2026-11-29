@@ -10,7 +10,12 @@ function bindShell() {
 }
 const messageScreen = (title, text) => { $app.innerHTML = shell('MK Soundsystem') + `<main><div class="login-box"><h2>${escapeHtml(title)}</h2><p class="hint" style="margin-top:0;">${text}</p></div></main>`; };
 
-function renderSetupNeeded() { messageScreen('Bijna klaar', 'De website is nog niet gekoppeld aan Supabase. Open het bestand <b>js/config.js</b> en vul je Supabase-adres en sleutel in. Het stappenplan legt uit hoe.'); }
+function renderSetupNeeded() {
+  if (!window.MK_CONFIG) {       // config.js could not be read at all: almost always a missing quote or comma
+    return messageScreen('Fout in js/config.js', 'Het bestand <b>js/config.js</b> kan niet gelezen worden. Meestal ontbreekt er een <b>aanhalingsteken</b> of een <b>komma</b>. De twee waarden moeten tussen <b>enkele aanhalingstekens</b> staan, en de eerste regel moet eindigen op een komma:<br><br><code style="display:block;white-space:pre-wrap;background:var(--panel2);padding:10px;border-radius:6px;font-size:12px;">SUPABASE_URL: \'https://jouwproject.supabase.co\',\nSUPABASE_ANON_KEY: \'jouw-sleutel\'</code>');
+  }
+  messageScreen('Bijna klaar', 'De website is nog niet gekoppeld aan Supabase. Open het bestand <b>js/config.js</b> en vul je Supabase-adres en sleutel in. Het stappenplan legt uit hoe.');
+}
 function renderNoAccess() {
   messageScreen('Geen toegang', 'Dit account heeft geen toegang tot het beheer. Log uit en probeer met een ander account.<br><br><button class="btn btn-ghost" id="logoutBtn">Uitloggen</button>');
   document.getElementById('logoutBtn').onclick = async () => { await api.logout(); S.admin = null; route(); };
@@ -26,7 +31,7 @@ function renderLogin(msg) {
     e.preventDefault(); const btn = document.getElementById('loginBtn'), m = document.getElementById('loginMsg');
     btn.disabled = true; btn.textContent = 'Bezig…'; m.textContent = '';
     try { await api.login(document.getElementById('loginEmail').value.trim(), document.getElementById('loginPw').value); S.admin = null; route(); }
-    catch (err) { btn.disabled = false; btn.textContent = 'Inloggen'; m.textContent = 'Onjuist e-mailadres of wachtwoord.'; }
+    catch (err) { btn.disabled = false; btn.textContent = 'Inloggen'; m.textContent = err.message === 'network' ? 'Geen verbinding met de database. Controleer het adres en de sleutel in js/config.js.' : 'Onjuist e-mailadres of wachtwoord.'; }
   };
 }
 
@@ -74,7 +79,7 @@ async function renderDashboard(gen) {
   $app.innerHTML = shell('Beheerdersoverzicht', true) + `<main id="main"><div class="center-msg">Formulieren laden…</div></main>`; bindShell();
   let forms, blocked;
   try { [forms, blocked] = await Promise.all([api.list(), api.blockedList()]); }
-  catch (e) { if (gen !== S.gen) return; return messageScreen('Laden mislukt', 'De gegevens konden niet geladen worden. Controleer je verbinding en <a href="#/" onclick="route();return false;">probeer opnieuw</a>.'); }
+  catch (e) { if (gen !== S.gen) return; return messageScreen('Laden mislukt', 'De gegevens konden niet geladen worden. Controleer je verbinding (en het adres in js/config.js) en <a href="#/" onclick="route();return false;">probeer opnieuw</a>.'); }
   if (gen !== S.gen) return;
   S.dossiers = forms; S.blocked = blocked || {};
   const main = document.getElementById('main'); main.classList.add('wide');
