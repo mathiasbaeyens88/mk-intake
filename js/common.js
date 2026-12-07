@@ -1,5 +1,5 @@
 /* Shared helpers: text safety, messages, dialogs, form fields, dates. */
-const APP_VERSION = 'gh-2026-10-26';
+const APP_VERSION = 'gh-2026-11-meldingen';
 const $app = document.getElementById('app');
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 const MONTHS_NL = ['januari','februari','maart','april','mei','juni','juli','augustus','september','oktober','november','december'];

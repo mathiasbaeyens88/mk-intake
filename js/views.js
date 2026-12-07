@@ -1,12 +1,13 @@
 /* Screens: login, overview (list + calendar), dossier, client form. */
 function shell(subtitle, admin) {
   const bar = admin ? `<span class="sub mono" style="display:flex;gap:10px;align-items:center;"><span style="opacity:.5">${APP_VERSION}</span>
-    <button class="btn btn-ghost btn-mini" id="refreshBtn" title="Vernieuwen">↻</button><button class="btn btn-ghost btn-mini" id="logoutBtn">Uitloggen</button></span>` : '';
+    <button class="btn btn-ghost btn-mini" id="notifyBtn" title="Meldingen op je gsm">🔔</button><button class="btn btn-ghost btn-mini" id="refreshBtn" title="Vernieuwen">↻</button><button class="btn btn-ghost btn-mini" id="logoutBtn">Uitloggen</button></span>` : '';
   return `<div class="hero"><div class="hero-waves">${'<i></i>'.repeat(40)}</div></div><div class="statusbar"><span class="sub">${escapeHtml(subtitle)}</span>${bar}</div>`;
 }
 function bindShell() {
   const lo = document.getElementById('logoutBtn'); if (lo) lo.onclick = async () => { await api.logout(); S.admin = null; location.hash = '#/'; route(); };
   const rf = document.getElementById('refreshBtn'); if (rf) rf.onclick = () => route();
+  const nb = document.getElementById('notifyBtn'); if (nb) nb.onclick = openNotifyModal;
 }
 const messageScreen = (title, text) => { $app.innerHTML = shell('MK Soundsystem') + `<main><div class="login-box"><h2>${escapeHtml(title)}</h2><p class="hint" style="margin-top:0;">${text}</p></div></main>`; };
 
@@ -33,6 +34,32 @@ function renderLogin(msg) {
     try { await api.login(document.getElementById('loginEmail').value.trim(), document.getElementById('loginPw').value); S.admin = null; route(); }
     catch (err) { btn.disabled = false; btn.textContent = 'Inloggen'; m.textContent = err.message === 'network' ? 'Geen verbinding met de database. Controleer het adres en de sleutel in js/config.js.' : 'Onjuist e-mailadres of wachtwoord.'; }
   };
+}
+
+/* ---------- notifications on your phone (via the free ntfy app) ---------- */
+async function openNotifyModal() {
+  let st; try { st = await api.notifyGet(); } catch (e) { return toast('Meldingen laden is mislukt, probeer opnieuw.'); }
+  const ov = openModal('', 480), box = ov.querySelector('.modal-box');
+  const base = location.origin + location.pathname;
+  const draw = (s) => {
+    const on = !!(s && s.topic);
+    box.innerHTML = `<div class="modal-head"><h3>🔔 Meldingen op je gsm</h3><button class="modal-close" id="nfX">&times;</button></div><div class="modal-body">
+      <p style="margin-top:0;">Je krijgt een melding wanneer een <b>klant iets invult</b> (hoogstens één keer per 30 minuten per klant), wanneer een klant <b>bevestigt</b>, en wanneer een <b>medebeheerder</b> een dossier aanmaakt of wijzigt. Je eigen acties melden we niet aan jezelf.</p>
+      ${on ? `<p style="margin:14px 0 6px;color:var(--text);">Jouw persoonlijke onderwerp (geheim, zoals een wachtwoord):</p>
+        <div style="display:flex;gap:8px;"><input readonly id="nfTopic" value="${escapeHtml(s.topic)}" style="flex:1;font-family:'JetBrains Mono',monospace;font-size:13px;"><button class="btn btn-ghost" id="nfCopy">Kopieer</button></div>
+        <ol style="font-size:13px;line-height:1.7;padding-left:20px;margin:14px 0;"><li>Installeer de gratis app <b>ntfy</b> (App Store of Google Play).</li><li>Open de app, tik op <b>+</b>, plak het onderwerp hierboven en laat de server op <b>ntfy.sh</b> staan.</li><li>Sta meldingen toe als de app dat vraagt, en tik hieronder op <b>Stuur testmelding</b>.</li></ol>
+        <label style="display:flex;gap:10px;font-size:13px;align-items:flex-start;cursor:pointer;"><input type="checkbox" id="nfNames" ${s.names ? 'checked' : ''} style="width:16px;height:16px;margin-top:2px;"><span>Toon de naam van de klant in de melding. Zet dit uit als je geen namen via een externe dienst wil laten lopen.</span></label>
+        <p id="nfMsg" style="font-size:12.5px;margin:12px 0 0;min-height:1em;"></p>` : `<p style="font-size:13px;">Meldingen verlopen via de gratis dienst <b>ntfy.sh</b>. Er worden alleen korte berichten verstuurd, bijvoorbeeld "Sarah en Dries heeft het formulier bevestigd".</p><p id="nfMsg" style="font-size:12.5px;margin:12px 0 0;min-height:1em;"></p>`}</div>
+      <div class="modal-foot" style="gap:8px;flex-wrap:wrap;">${on ? `<button class="btn btn-danger" id="nfOff">Uitzetten</button><button class="btn btn-primary" id="nfTest">Stuur testmelding</button>` : `<button class="btn btn-primary" id="nfOn">Meldingen aanzetten</button>`}</div>`;
+    const $ = i => box.querySelector(i), say = (t, bad) => { const m = $('#nfMsg'); m.textContent = t; m.style.color = bad ? 'var(--cue)' : 'var(--live)'; };
+    $('#nfX').onclick = () => ov.remove();
+    if (!on) { $('#nfOn').onclick = async () => { try { draw(await api.notifySetup(true, base)); } catch (e) { say('Aanzetten is mislukt, probeer opnieuw.', true); } }; return; }
+    $('#nfCopy').onclick = () => copyText(s.topic, 'Onderwerp gekopieerd');
+    $('#nfNames').onchange = async e => { try { await api.notifySetup(e.target.checked, base); say('Opgeslagen.'); } catch (x) { say('Opslaan is mislukt.', true); e.target.checked = !e.target.checked; } };
+    $('#nfTest').onclick = async () => { try { await api.notifyTest(); say('Testmelding verstuurd. Komt hij niet binnen? Controleer in Supabase of de uitbreiding pg_net aanstaat (zie het stappenplan).'); } catch (e) { say('Versturen is mislukt.', true); } };
+    $('#nfOff').onclick = async () => { if (!(await confirmModal('Meldingen uitzetten? Je kan ze later opnieuw aanzetten met hetzelfde of een nieuw onderwerp.', 'Uitzetten'))) return; try { await api.notifyOff(); draw({ topic: null, names: s.names }); toast('Meldingen staan uit'); } catch (e) { say('Uitzetten is mislukt.', true); } };
+  };
+  draw(st);
 }
 
 /* ---------- overview ---------- */

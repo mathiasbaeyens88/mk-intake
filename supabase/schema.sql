@@ -45,6 +45,17 @@ create table if not exists public.blocked_days (
   created_at timestamptz not null default now()
 );
 
+-- Meldingen op je gsm (via de gratis app ntfy)
+alter table public.admins   add column if not exists ntfy_topic text;
+alter table public.admins   add column if not exists ntfy_names boolean not null default true;
+alter table public.admins   add column if not exists ntfy_base  text;
+alter table public.dossiers add column if not exists last_client_notice_at timestamptz;
+do $$ begin
+  create extension if not exists pg_net;
+exception when others then
+  raise notice 'pg_net kon niet automatisch aangezet worden: zet het aan via Database > Extensions.';
+end $$;
+
 -- Rijbeveiliging aan zonder enige regel = niemand komt er rechtstreeks aan.
 alter table public.admins       enable row level security;
 alter table public.dossiers     enable row level security;
@@ -106,6 +117,31 @@ language sql immutable set search_path = public, pg_temp as $$
     'dj', d.dj - 'internalNotes', 'client', d.client);
 $$;
 
+-- Stuurt een melding naar elke beheerder die meldingen aanzette (behalve p_except, de beheerder die het zelf deed).
+-- Een mislukte melding mag NOOIT het opslaan van een dossier blokkeren.
+create or replace function public.notify_admins(
+  p_title text, p_msg_names text, p_msg_generic text, p_tag text, p_dossier uuid, p_except text default null
+) returns void
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare r record;
+begin
+  for r in select a.ntfy_topic, a.ntfy_names, a.ntfy_base from public.admins a
+           where coalesce(a.ntfy_topic, '') <> '' and (p_except is null or lower(a.email) <> lower(p_except)) loop
+    begin
+      perform net.http_post(
+        url     := 'https://ntfy.sh',
+        body    := jsonb_strip_nulls(jsonb_build_object(
+                     'topic', r.ntfy_topic, 'title', p_title,
+                     'message', case when r.ntfy_names then p_msg_names else p_msg_generic end,
+                     'tags', jsonb_build_array(p_tag),
+                     'click', case when r.ntfy_base is not null and p_dossier is not null then r.ntfy_base || '#/d/' || p_dossier::text end)),
+        headers := '{"Content-Type": "application/json"}'::jsonb);
+    exception when others then null;
+    end;
+  end loop;
+exception when others then null;
+end $$;
+
 -- ---------- functies voor de beheerder ------------------------------------------
 
 create or replace function public.admin_ping() returns boolean
@@ -139,6 +175,9 @@ begin
   if not public.is_admin() then raise exception 'no_access'; end if;
   if v_name = '' then v_name := 'Naamloze klant'; end if;
   insert into public.dossiers (client_name) values (v_name) returning * into d;
+  perform public.notify_admins('Nieuw dossier',
+    'Nieuw dossier: ' || d.client_name || ' (aangemaakt door ' || split_part(coalesce(auth.jwt() ->> 'email', ''), '@', 1) || ')',
+    'Er is een nieuw dossier aangemaakt', 'new', d.id, auth.jwt() ->> 'email');
   return public.dossier_to_json(d);
 end $$;
 
@@ -166,6 +205,9 @@ begin
     version      = d.version + 1,
     updated_at   = now()
   where id = p_id returning * into d;
+  perform public.notify_admins('Dossier gewijzigd',
+    d.client_name || ' is gewijzigd door ' || split_part(coalesce(auth.jwt() ->> 'email', ''), '@', 1),
+    'Een dossier is gewijzigd', 'pencil', d.id, auth.jwt() ->> 'email');
   return public.dossier_to_json(d);
 end $$;
 
@@ -228,6 +270,48 @@ begin
   end loop;
 end $$;
 
+-- Meldingen instellen door de beheerder zelf (via het belletje in de website)
+create or replace function public.admin_notify_get() returns jsonb
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+begin
+  if not public.is_admin() then raise exception 'no_access'; end if;
+  return coalesce((select jsonb_build_object('topic', a.ntfy_topic, 'names', a.ntfy_names)
+                   from public.admins a where lower(a.email) = lower(auth.jwt() ->> 'email')), '{}'::jsonb);
+end $$;
+
+create or replace function public.admin_notify_setup(p_names boolean default true, p_base text default null) returns jsonb
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare r jsonb;
+begin
+  if not public.is_admin() then raise exception 'no_access'; end if;
+  update public.admins set
+    ntfy_topic = coalesce(nullif(ntfy_topic, ''), 'mk-' || substr(replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', ''), 1, 24)),
+    ntfy_names = coalesce(p_names, true),
+    ntfy_base  = case when p_base ~ '^https://' then left(p_base, 200) else ntfy_base end
+  where lower(email) = lower(auth.jwt() ->> 'email');
+  select jsonb_build_object('topic', a.ntfy_topic, 'names', a.ntfy_names) into r from public.admins a where lower(a.email) = lower(auth.jwt() ->> 'email');
+  return r;
+end $$;
+
+create or replace function public.admin_notify_test() returns void
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare a public.admins;
+begin
+  if not public.is_admin() then raise exception 'no_access'; end if;
+  select * into a from public.admins where lower(email) = lower(auth.jwt() ->> 'email');
+  if coalesce(a.ntfy_topic, '') = '' then raise exception 'invalid'; end if;
+  perform net.http_post(url := 'https://ntfy.sh',
+    body := jsonb_build_object('topic', a.ntfy_topic, 'title', 'Testmelding', 'message', 'Dit is een testmelding van je DJ-intake. Het werkt!', 'tags', jsonb_build_array('tada')),
+    headers := '{"Content-Type": "application/json"}'::jsonb);
+end $$;
+
+create or replace function public.admin_notify_off() returns void
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  if not public.is_admin() then raise exception 'no_access'; end if;
+  update public.admins set ntfy_topic = null where lower(email) = lower(auth.jwt() ->> 'email');
+end $$;
+
 -- ---------- functies voor de klant (geen account, enkel de geheime code) ---------
 
 create or replace function public.client_get(p_token text) returns jsonb
@@ -242,13 +326,15 @@ end $$;
 
 create or replace function public.client_save(p_token text, p_client jsonb, p_confirm boolean default false) returns jsonb
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare d public.dossiers;
+declare d public.dossiers; v_notice boolean;
 begin
   if p_token is null or p_token !~ '^[0-9a-f]{40}$' then raise exception 'not_found'; end if;
   select * into d from public.dossiers where client_token = p_token for update;
   if not found then raise exception 'not_found'; end if;
   if d.status = 'submitted' then raise exception 'locked'; end if;
+  v_notice := not coalesce(p_confirm, false) and (d.last_client_notice_at is null or d.last_client_notice_at < now() - interval '30 minutes');
   update public.dossiers set
+    last_client_notice_at = case when v_notice then now() else d.last_client_notice_at end,
     client       = d.client || public.clean_fields(p_client, public.client_keys(), 4000),
     status       = case when coalesce(p_confirm, false) then 'submitted' else d.status end,
     submitted_at = case when coalesce(p_confirm, false) then now() else d.submitted_at end,
@@ -256,6 +342,13 @@ begin
     version      = d.version + 1,
     updated_at   = now()
   where id = d.id returning * into d;
+  if coalesce(p_confirm, false) then
+    perform public.notify_admins('Klant heeft bevestigd', d.client_name || ' heeft het formulier bevestigd',
+      'Een klant heeft het formulier bevestigd', 'white_check_mark', d.id, null);
+  elsif v_notice then
+    perform public.notify_admins('Klant vult in', d.client_name || ' heeft gegevens ingevuld of gewijzigd',
+      'Een klant heeft gegevens ingevuld of gewijzigd', 'pencil2', d.id, null);
+  end if;
   return public.client_view_json(d);
 end $$;
 
@@ -279,6 +372,11 @@ revoke all on function public.admin_delete(uuid)                                
 revoke all on function public.admin_blocked_list()                                   from public, anon, authenticated;
 revoke all on function public.admin_blocked_add(jsonb)                               from public, anon, authenticated;
 revoke all on function public.admin_blocked_remove(jsonb)                            from public, anon, authenticated;
+revoke all on function public.notify_admins(text, text, text, text, uuid, text)         from public, anon, authenticated;
+revoke all on function public.admin_notify_get()                                     from public, anon, authenticated;
+revoke all on function public.admin_notify_setup(boolean, text)                      from public, anon, authenticated;
+revoke all on function public.admin_notify_test()                                    from public, anon, authenticated;
+revoke all on function public.admin_notify_off()                                     from public, anon, authenticated;
 revoke all on function public.client_get(text)                                       from public, anon, authenticated;
 revoke all on function public.client_save(text, jsonb, boolean)                      from public, anon, authenticated;
 
@@ -293,6 +391,11 @@ grant execute on function public.admin_delete(uuid)                             
 grant execute on function public.admin_blocked_list()                                to authenticated;
 grant execute on function public.admin_blocked_add(jsonb)                            to authenticated;
 grant execute on function public.admin_blocked_remove(jsonb)                         to authenticated;
+
+grant execute on function public.admin_notify_get()                                  to authenticated;
+grant execute on function public.admin_notify_setup(boolean, text)                   to authenticated;
+grant execute on function public.admin_notify_test()                                 to authenticated;
+grant execute on function public.admin_notify_off()                                  to authenticated;
 
 -- Klant (zonder login, met geheime code): enkel deze twee.
 grant execute on function public.client_get(text)                                    to anon, authenticated;
